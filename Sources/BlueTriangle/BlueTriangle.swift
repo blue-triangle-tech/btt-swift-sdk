@@ -1165,6 +1165,9 @@ public extension BlueTriangle {
         
         if let session = session(), timer.enableAllTracking {
             purchaseConfirmation?.orderTime = timer.endTime
+            if let purchaseConfirmation {
+                sessionManager?.deduplicatePurchase(purchaseConfirmation)
+            }
             if let event = timer.getEvent() {
                 timer.nativeAppProperties.eventId = event.id
             }
@@ -1591,9 +1594,10 @@ extension BlueTriangle {
 
     public static func storeException(exception: NSException) {
         if let session = session() {
-            let pageName = BlueTriangle.recentTimer()?.getPageName()
-            let segment = BlueTriangle.recentTimer()?.getTrafficSegment() ?? session.trafficSegmentName
-            let pageType = BlueTriangle.recentTimer()?.page.pageType ?? session.pageType
+            let lastPage = BTTScreenLifecycleTracker.lastPage
+            let pageName = BlueTriangle.recentTimer()?.getPageName() ?? lastPage?.name
+            let segment = BlueTriangle.recentTimer()?.getTrafficSegment() ?? lastPage?.segment ?? session.trafficSegmentName
+            let pageType = BlueTriangle.recentTimer()?.page.pageType ?? lastPage?.pageType ?? session.pageType
             var nativeApp = NativeAppProperties.nstEmpty
             nativeApp.breadcrumbs = BlueTriangle.breadcrumbManager?.breadcrumbs()
             nativeApp.eMeta = EMetaBuilder.build(source: .nsException, build: EMetaBuilder.currentBuild, arch: EMetaBuilder.currentArch)
@@ -1770,6 +1774,7 @@ extension BlueTriangle{
             sessionManager?.stop()
             sessionManager = disableModeSessionManager
             sessionManager?.start(with: expiry)
+            notifyTrackingDisabled()
         }
     }
 }
@@ -1787,7 +1792,60 @@ extension BlueTriangle {
 
 // MARK: - Remote config
 extension BlueTriangle {
-   
+
+    private static var _onConfigurationChanged: ((SdkConfiguration) -> Void)?
+    private static var _lastConfiguration: SdkConfiguration?
+    private static var _lastConfigSession: SessionData?
+
+    /// Called on the main queue with the configuration applied to the SDK for the current session
+    /// (new session and every app launch). Exposes the config to the React Native SDK, like the
+    /// Android SDK's `IConfigListener.onConfigurationChanged`. If a configuration was already
+    /// applied, setting this calls it at once with the latest one.
+    @objc public static var onConfigurationChanged: ((SdkConfiguration) -> Void)? {
+        get { trackingLock.sync { _onConfigurationChanged } }
+        set {
+            let lastConfig: SdkConfiguration? = trackingLock.sync {
+                _onConfigurationChanged = newValue
+                return _lastConfiguration
+            }
+            if let newValue, let lastConfig {
+                DispatchQueue.main.async { newValue(lastConfig) }
+            }
+        }
+    }
+
+    internal static func notifyConfigurationChanged(session: SessionData) {
+        let config = SdkConfiguration(session: session, enableAllTracking: enableAllTracking)
+        let callback: ((SdkConfiguration) -> Void)? = trackingLock.sync {
+            _lastConfigSession = session
+            _lastConfiguration = config
+            return _onConfigurationChanged
+        }
+        guard let callback else { return }
+        DispatchQueue.main.async { callback(config) }
+    }
+
+    /// Sends the last applied configuration again with the new `enableAllTracking` value,
+    /// so React Native is told when remote config turns tracking off or on.
+    internal static func notifyEnableAllTrackingChanged() {
+        guard let session = trackingLock.sync({ _lastConfigSession }) else { return }
+        notifyConfigurationChanged(session: session)
+    }
+
+    /// Tells React Native that tracking is off. Called when the SDK switches to disabled mode,
+    /// including at launch, when no session (and so no session config) exists.
+    internal static func notifyTrackingDisabled() {
+        // A fresh session holds the SDK's current settings, with every sampling decision off.
+        let config = SdkConfiguration(session: SessionData(expiration: 0), enableAllTracking: false)
+        let callback: ((SdkConfiguration) -> Void)? = trackingLock.sync {
+            _lastConfigSession = nil
+            _lastConfiguration = config
+            return _onConfigurationChanged
+        }
+        guard let callback else { return }
+        DispatchQueue.main.async { callback(config) }
+    }
+
     internal static func updateNetworkSampleRate(_ rate : Double) {
         configuration.networkSampleRate = rate
     }
@@ -1955,9 +2013,11 @@ extension BlueTriangle {
     internal static func updateGroupingTapDetection(_ enabled : Bool) {
         configuration.enableGroupingTapDetection = enabled
         breadcrumbManager?.updateBreadcrumbFeatures()
+#if os(iOS)
         if enabled {
             UIApplication.setUpActionSwizzling()
         }
+#endif
     }
     
     internal static func updateCheckoutTracking(_ enabled: Bool) {
