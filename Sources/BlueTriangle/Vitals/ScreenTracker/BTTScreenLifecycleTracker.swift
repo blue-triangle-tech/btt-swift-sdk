@@ -36,7 +36,17 @@ public class BTTScreenLifecycleTracker : BTScreenLifecycleTracker{
     private(set) var logger : Logging?
     private var startTimerPages = [String : (name: String, title: String)]()
     private let lock = NSLock()
-    
+
+    /// Last screen that loaded/appeared, used for errors raised while no timer is running.
+    private static let lastPageLock = NSLock()
+    typealias LastPage = (name: String, segment: String, pageType: String)
+    private static var _lastPage: LastPage?
+    static var lastPage: LastPage? { lastPageLock.sync { _lastPage } }
+
+    /// Last screen saved by the previous run (on background), for next-launch MetricKit reports.
+    static let previousRunLastPage: LastPage? = UserDefaultsUtility.getData(type: [String].self, forKey: .lastScreenPage)
+        .flatMap { $0.count == 3 ? ($0[0], $0[1], $0[2]) : nil }
+
     internal init() {
         registerAppForegroundAndBackgroundNotification()
     }
@@ -93,10 +103,20 @@ public class BTTScreenLifecycleTracker : BTScreenLifecycleTracker{
                 let pageType = BlueTriangle.pageType == Constants.defaultPageType ? Constants.SCREEN_TRACKING_PAGE_TYPE : BlueTriangle.pageType
                 SignalHandler.setTraficSegment(traficSegment)
                 SignalHandler.setPageType(pageType)
+                Self.lastPageLock.sync { Self._lastPage = (pageName, traficSegment, pageType) }
             }
         }
     }
     
+    /// Records a JS-thread hang on the screen's running timer. Ignored if the screen isn't being
+    /// tracked right now (e.g. while the app is in the background).
+    func reportJSHang(id: String, durationMs: Millisecond) {
+        lock.sync {
+            guard enableLifecycleTracker, let timerActivity = btTimeActivityrMap[id] else { return }
+            timerActivity.addJSHang(durationMs: durationMs)
+        }
+    }
+
     private func getTimerActivity(_ pageName : String, id : String, pageTitle : String = "") -> TimerMapActivity{
         if let btTimerActivity = btTimeActivityrMap[id] {
             btTimerActivity.setPageName(pageName,title: pageTitle)
@@ -155,6 +175,8 @@ public class BTTScreenLifecycleTracker : BTScreenLifecycleTracker{
     }
     
     @objc private func appMovedToBackground() {
+        _ = Self.previousRunLastPage // read the previous run's page before overwriting it
+        if let page = Self.lastPage { UserDefaultsUtility.setData(value: [page.name, page.segment, page.pageType], key: .lastScreenPage) }
         BlueTriangle.screenTracker?.stopActiveTimersWhenAppWentToBackground()
     }
     
@@ -290,6 +312,15 @@ class TimerMapActivity {
         default:
             confidenceRate = 0
             confidenceMsg = "Lifecycle tracking information are missing"
+        }
+    }
+
+    /// Records a JS-thread hang on this screen's timer and, when grouped, on its group timer
+    /// (whose report is the one sent for grouped screens).
+    func addJSHang(durationMs: Millisecond) {
+        timer.addJSHang(durationMs: durationMs)
+        if timer.isGroupTimer {
+            BlueTriangle.groupTimer.addJSHang(durationMs: durationMs, for: timer)
         }
     }
 

@@ -21,10 +21,12 @@ protocol SessionManagerProtocol  {
     /// The saved session, read without taking the session lock.
     func savedSessionData() -> SessionData?
     func stop()
+    func deduplicatePurchase(_ purchase: PurchaseConfirmation)
 }
 
 extension SessionManagerProtocol {
     func savedSessionData() -> SessionData? { nil }
+    func deduplicatePurchase(_ purchase: PurchaseConfirmation) {}
 }
 
 
@@ -157,6 +159,21 @@ class SessionManager : SessionManagerProtocol{
         sessionStore.retrieveSessionData()
     }
 
+    func deduplicatePurchase(_ purchase: PurchaseConfirmation) {
+        let orderNumber = purchase.orderNumber
+        guard !orderNumber.isEmpty else { return }
+        lock.sync {
+            let session = currentSession ?? invalidateSession()
+            if let lastPurchase = session.lastPurchaseConfirmation, purchase.isDuplicate(of: lastPurchase) {
+                purchase.deduplicate(keeping: lastPurchase)
+                logger.info("BlueTriangle:SessionManager: Duplicate purchase for order \(orderNumber); cart value sent as page value")
+            } else {
+                session.lastPurchaseConfirmation = purchase.makeCopy()
+                sessionStore.saveSession(session)
+            }
+        }
+    }
+
     private func updateSession(){
         let seesion = self.invalidateSession()
         BlueTriangle.updateSession(seesion)
@@ -262,6 +279,7 @@ extension SessionManager {
                 BlueTriangle.updateConfigKey(session.configKey)
                 sessionStore.saveSession(session)
             }
+            BlueTriangle.notifyConfigurationChanged(session: session)
         }
     }
 }

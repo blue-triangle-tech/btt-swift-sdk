@@ -36,7 +36,7 @@ enum HangClassifier {
 
     static func classify(actual: CFTimeInterval, floorMs: Millisecond) -> Classification {
         let durationMs = actual * 1000
-        return Classification(isHang: durationMs > Double(floorMs), durationMs: durationMs)
+        return Classification(isHang: durationMs >= Double(floorMs), durationMs: durationMs)
     }
 }
 
@@ -61,7 +61,12 @@ final class ResponsivenessTracker: ResponsivenessTracking {
     private var totalHangDuration: Double = 0
     private var longestHang: Double = 0
     private var hitchHistograms: [HitchHistogramBucket] = HitchHistogramBucket.makeDefaultBuckets()
+    private var jsHangCount: Int64 = 0
+    private var jsTotalHangDuration: Millisecond = 0
+    private var jsLongestHang: Millisecond = 0
+    private let jsLock = NSLock()
     private let now: () -> CFTimeInterval
+    private var resignActiveObserver: NSObjectProtocol?
 
     init(
         relativeTolerance: Double = Constants.Responsiveness.relativeTolerance,
@@ -76,6 +81,7 @@ final class ResponsivenessTracker: ResponsivenessTracking {
     }
 
     deinit {
+        removeResignActiveObserver()
         if state != .ended {
             displayLink?.invalidate()
         }
@@ -91,21 +97,47 @@ final class ResponsivenessTracker: ResponsivenessTracking {
         totalHangDuration = 0
         longestHang = 0
         hitchHistograms = HitchHistogramBucket.makeDefaultBuckets()
+        jsLock.sync {
+            jsHangCount = 0
+            jsTotalHangDuration = 0
+            jsLongestHang = 0
+        }
 
         displayLink?.invalidate()
         let link = CADisplayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.tick))
         link.add(to: .main, forMode: .common)
         displayLink = link
+        observeResignActive()
         state = .started
     }
 
     func end() {
+        removeResignActiveObserver()
         flushPendingGapIfNeeded()
-        // Nothing is measured after end, so a later makeReport() must not count the time since as a hang.
         lastTimestamp = 0
         displayLink?.invalidate()
         displayLink = nil
         state = .ended
+    }
+
+    // Time spent outside the app (Notification Center, Control Center, a system alert, the app switcher)
+    // is not a hang: drop the last tick as soon as the app resigns active, so neither the next tick nor
+    // the flush in end() measures that gap. A real freeze blocks the main thread, so this can't fire during one.
+    private func observeResignActive() {
+        removeResignActiveObserver()
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.lastTimestamp = 0
+        }
+    }
+
+    private func removeResignActiveObserver() {
+        guard let resignActiveObserver else { return }
+        NotificationCenter.default.removeObserver(resignActiveObserver)
+        self.resignActiveObserver = nil
     }
 
     private func flushPendingGapIfNeeded() {
@@ -120,8 +152,21 @@ final class ResponsivenessTracker: ResponsivenessTracking {
         lastTimestamp = currentTime
     }
 
+    // MARK: - JS-thread hangs (React Native)
+
+    func addJSHang(durationMs: Millisecond) {
+        jsLock.sync {
+            jsHangCount += 1
+            jsTotalHangDuration += durationMs
+            jsLongestHang = max(jsLongestHang, durationMs)
+        }
+    }
+
+    // MARK: - Report
+
     func makeReport() -> ResponsivenessReport {
         flushPendingGapIfNeeded()
+        let js = jsLock.sync { (hangCount: jsHangCount, totalHangDuration: jsTotalHangDuration, longestHang: jsLongestHang) }
         return ResponsivenessReport(
             hitchCount: hitchCount,
             totalHitchDuration: Millisecond(totalHitchDuration.rounded()),
@@ -131,12 +176,13 @@ final class ResponsivenessTracker: ResponsivenessTracking {
             longestHang: Millisecond(longestHang.rounded()),
             totalFrameCount: totalFrameCount,
             hitchHistograms: hitchHistograms,
-            hitchesSeverity: HitchHistogramBucket.weightedMean(hitchHistograms))
+            hitchesSeverity: HitchHistogramBucket.weightedMean(hitchHistograms),
+            jsHangCount: js.hangCount,
+            jsTotalHangDuration: js.totalHangDuration,
+            jsLongestHang: js.longestHang)
     }
 
     fileprivate func tick(_ link: CADisplayLink) {
-        // Frames stop while the app is not active - that time is not a hang, so measuring
-        // restarts from the first frame once the app is active again.
         guard UIApplication.shared.applicationState == .active else {
             lastTimestamp = 0
             return
