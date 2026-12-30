@@ -24,6 +24,12 @@ final class MetricKitWatchDog: NSObject {
     private var startupTask: Task<Void, Error>?
     private(set) var observingSince: Date?
 
+    /// Guards `startupTask` / `isSubscribed` / `isStopped`: `start()`'s delayed task and
+    /// `stop()` run on different queues.
+    private let subscriptionLock = NSLock()
+    private var isSubscribed = false
+    private var isStopped = false
+
     init(session: @escaping SessionProvider, uploader: Uploading, logger: Logging) {
         self.session = session
         self.uploader = uploader
@@ -33,24 +39,47 @@ final class MetricKitWatchDog: NSObject {
     func start() {
         PendingCrashRecordStore.removeExpiredCrashRecords()
         self.observingSince = Date()
+        subscriptionLock.lock()
+        isStopped = false
         self.startupTask = Task.delayed(byTimeInterval: Constants.startupDelay, priority: .utility) { [weak self] in
-            defer { self?.startupTask = nil }
             guard let strongSelf = self else { return }
-            MXMetricManager.shared.add(strongSelf)
+            strongSelf.subscribe()
         }
+        subscriptionLock.unlock()
         logger.info("MetricKit Watch Dog started.")
     }
 
     func stop() {
+        subscriptionLock.lock()
         self.startupTask?.cancel()
         self.startupTask = nil
-        MXMetricManager.shared.remove(self)
+        isStopped = true
+        let wasSubscribed = isSubscribed
+        isSubscribed = false
+        subscriptionLock.unlock()
+
+        // Only unsubscribe if we actually subscribed: remote config can turn
+        // crash tracking off before the delayed `add` has run.
+        if wasSubscribed {
+            MXMetricManager.shared.remove(self)
+        }
         logger.info("MetricKit Watch Dog stopped.")
     }
 
-    deinit {
-        MXMetricManager.shared.remove(self)
+    private func subscribe() {
+        subscriptionLock.lock()
+        defer { subscriptionLock.unlock() }
+        // `stop()` may have run while the startup delay was in flight.
+        guard !isStopped, !isSubscribed else { return }
+        MXMetricManager.shared.add(self)
+        isSubscribed = true
     }
+
+    // No `MXMetricManager.shared.remove(self)` in deinit: MetricKit removes
+    // subscribers asynchronously on its own queue, so passing an object that
+    // is being deallocated leaves it with a dangling pointer and crashes with
+    // EXC_BAD_ACCESS in -[MXMetricManager removeSubscriber:]. MetricKit holds
+    // subscribers weakly, so a released watchdog drops out on its own.
 }
 
 // MARK: - MXMetricManagerSubscriber

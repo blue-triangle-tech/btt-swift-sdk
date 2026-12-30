@@ -1,4 +1,18 @@
-# Blue Triangle 3.16.1, Latest
+# Blue Triangle 3.16.2, Latest
+### New Features & Improvements
+- Added purchase confirmation de-duplication so a repeated order (same order number within ±1 hour in a session) is not counted as revenue twice.
+- Added `onConfigurationChanged` so the React Native SDK uses the same remote config and sampling decisions as the native SDK.
+- Added `reportJSHang(durationMs:)` so React Native JS-thread hangs are included in the screen's responsiveness grade.
+- Added `setLogListener(_:)` so native SDK logs can be shown in the React Native terminal.
+- Added `symbolType` to MetricKit stack traces so crashes are symbolicated correctly.
+- MetricKit hang, slow launch, excessive CPU and disk write reports now send the same JSON stack trace as crashes.
+- Fixed the ANR message so it reads clearly: "Potential ANR Detected. A task blocked the main thread for 5.0 seconds."
+- Errors raised while no timer is running (ANR, memory warning, network error, crash) now send the last screen's name instead of the default page name. MetricKit reports from an earlier run send that run's last screen when it can be matched to the report's time window.
+- A main-thread stall of exactly 750 ms now counts as a hang (previously only longer than 750 ms).
+- Time spent outside the app (Notification Center, Control Center, a system alert, the app switcher) is no longer counted as a hang.
+- App installs are now reported on the first launch with no saved app version, however long after the install it is. Existing users who update to the first app version that tracks installs are also counted once, so expect a one-time rise in installs.
+
+# Blue Triangle 3.16.1, Dec 11 2026
 ### New Features & Improvements
 - Fixed a possible NSMallocException crash when recording breadcrumbs.
 

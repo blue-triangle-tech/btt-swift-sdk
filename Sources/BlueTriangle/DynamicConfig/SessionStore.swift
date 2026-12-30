@@ -53,7 +53,7 @@ class SessionStore {
 }
 
 
-class SessionData: Codable {
+struct SessionData: Codable {
     let sessionID: Identifier
     var expiration: Millisecond
     var isNewSession: Bool
@@ -95,6 +95,7 @@ class SessionData: Codable {
     var enableBreadcrumbs : Bool
     var ignoreBreadcrumbs: Set<String>
     var configKey : String
+    var lastPurchaseConfirmation: SavedPurchase?
     
     init(expiration: Millisecond) {
         self.expiration = expiration

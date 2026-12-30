@@ -52,22 +52,22 @@ extension MetricKitWatchDog {
                     "totalCPUTime: \"\(measurementFormatter.string(from: $0.totalCPUTime))\"",
                     "totalSampledTime: \"\(measurementFormatter.string(from: $0.totalSampledTime))\""
                 ]
-                reportOrDefer($0, kind: .excessCPUUsage, summary: cpuExceptionSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin)
+                reportOrDefer($0, kind: .excessCPUUsage, summary: cpuExceptionSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin, timeStampEnd: payload.timeStampEnd)
             }
             payload.diskWriteExceptionDiagnostics?.forEach {
                 let extraPairs = ["writesCaused: \"\(measurementFormatter.string(from: $0.totalWritesCaused))\""]
-                reportOrDefer($0, kind: .heavyDiskWrite, summary: diskWriteSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin)
+                reportOrDefer($0, kind: .heavyDiskWrite, summary: diskWriteSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin, timeStampEnd: payload.timeStampEnd)
             }
             if #available(iOS 15.0, *) {
                 payload.hangDiagnostics?.forEach {
                     let extraPairs = ["hangDuration: \"\(measurementFormatter.string(from: $0.hangDuration))\""]
-                    reportOrDefer($0, kind: .hang, summary: hangSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin)
+                    reportOrDefer($0, kind: .hang, summary: hangSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin, timeStampEnd: payload.timeStampEnd)
                 }
             }
             if #available(iOS 16.0, *) {
                 payload.appLaunchDiagnostics?.forEach {
                     let extraPairs = ["launchDuration: \"\(measurementFormatter.string(from: $0.launchDuration))\""]
-                    reportOrDefer($0, kind: .slowLaunch, summary: appLaunchSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin)
+                    reportOrDefer($0, kind: .slowLaunch, summary: appLaunchSummary(for: $0), extraMetadataPairs: extraPairs, isLive: isLive, session: session, timeStampBegin: payload.timeStampBegin, timeStampEnd: payload.timeStampEnd)
                 }
             }
         }
@@ -92,7 +92,7 @@ extension MetricKitWatchDog {
 
     @available(iOS 16.0, *)
     func appLaunchSummary(for diagnostic: MXAppLaunchDiagnostic) -> String {
-        "Slow app launch detected, indicating that the app took longer than expected to launch"
+        "Slow app launch detected, indicating that the app took longer than expected to launch."
     }
 
     func crashTitle(for diagnostic: MXCrashDiagnostic) -> String {
@@ -126,13 +126,15 @@ extension MetricKitWatchDog {
 @available(iOS 14.0, *)
 extension MetricKitWatchDog {
     func reportCrash(_ diagnostic: MXCrashDiagnostic, isLive: Bool, session: Session, timeStampBegin: Date, timeStampEnd: Date) {
+        // A range whose end is before its start would crash.
+        let timeStampEnd = max(timeStampBegin, timeStampEnd)
         guard !hasFatalErrorSignpost(diagnostic) else {
             logger.debug("MetricKit Watch Dog: crash has a fatal-error signpost, skipping.")
             return
         }
 
-        let (message, flattenedStackTrace, crashLocation) = crashStyleMessage(summary: crashSummary(for: diagnostic), callStackTree: diagnostic.callStackTree)
-        let stackTrace = structuredStackTrace(for: diagnostic) ?? flattenedStackTrace
+        let (message, flattenedStackTrace, crashLocation) = crashStyleMessage(summary: crashSummary(for: diagnostic), callStackTree: diagnostic.callStackTree, shape: .crash)
+        let stackTrace = structuredStackTrace(for: diagnostic, shape: .crash) ?? flattenedStackTrace
 
         var extraPairs = [String]()
         if let signal = diagnostic.signal?.intValue { extraPairs.append("signal: \(signal)") }
@@ -164,22 +166,26 @@ extension MetricKitWatchDog {
                 await errorMetricStore.addCrash(id: timer.uuid, message: message, stackTrace: stackTrace, eMeta: eMeta, eIdentifier: crashLocation, breadcrumbs: BlueTriangle.breadcrumbManager?.breadcrumbs())
             }
         } else {
+            // A non-live diagnostic is from an earlier run: use the page that run saved, only if it matches this payload's window.
+            // The unwidened window: the page lookup adds its own tolerance.
+            let payloadWindow = timeStampBegin.timeIntervalSince1970.milliseconds...timeStampEnd.timeIntervalSince1970.milliseconds
+            let lastPage = isLive ? BTTScreenLifecycleTracker.lastPage : BTTScreenLifecycleTracker.previousRunLastPage(within: payloadWindow)
             uploadCrashReport(kind: .crash, sessionID: BlueTriangle.sessionID, message: message, stackTrace: stackTrace,
-                              pageName: nil, trafficSegment: nil, pageType: nil,
+                              pageName: lastPage?.name, trafficSegment: lastPage?.segment, pageType: lastPage?.pageType,
                               breadcrumbs: BlueTriangle.breadcrumbManager?.breadcrumbs(),
                               eMeta: eMeta, eIdentifier: crashLocation,
                               session: session, timeStampBegin: timeStampBegin)
         }
     }
 
-    /// Structured (JSON-string) stack trace for a crash diagnostic - nil if the call stack tree
-    /// can't be decoded or has no call stacks, in which case reportCrash() falls back to the
+    /// Structured (JSON-string) stack trace for any MetricKit diagnostic - nil if the call stack tree
+    /// can't be decoded or has no call stacks, in which case the caller falls back to the
     /// flattened plain-text format.
-    private func structuredStackTrace(for diagnostic: MXCrashDiagnostic) -> String? {
+    private func structuredStackTrace(for diagnostic: MXCallStackTreeProviding, shape: MXCallStackTreeJSON.Shape) -> String? {
         guard let tree = MXCallStackTreeJSON.decode(from: diagnostic.callStackTree.jsonRepresentation()) else {
             return nil
         }
-        return tree.buildStructuredStackTrace()
+        return tree.buildStructuredStackTrace(shape: shape)
     }
 
     private func crashSummary(for diagnostic: MXCrashDiagnostic) -> String {
@@ -217,16 +223,22 @@ extension MetricKitWatchDog {
         extraMetadataPairs: [String] = [],
         isLive: Bool,
         session: Session,
-        timeStampBegin: Date
+        timeStampBegin: Date,
+        timeStampEnd: Date
     ) {
         guard BlueTriangle.shouldReportNonFatalErrors else { return }
 
-        let (message, stackTrace, location) = crashStyleMessage(summary: summary, callStackTree: diagnostic.callStackTree)
+        // Hang, launch, CPU and disk write send a sampled tree, not a crash chain.
+        let (message, flattenedStackTrace, location) = crashStyleMessage(summary: summary, callStackTree: diagnostic.callStackTree, shape: .sampled)
+        let stackTrace = structuredStackTrace(for: diagnostic, shape: .sampled) ?? flattenedStackTrace
         let eMeta = eMetaString(diagnostic, extraPairs: extraMetadataPairs)
 
         guard isLive, let timer = BlueTriangle.recentTimer() else {
+            // A non-live diagnostic is from an earlier run: use the page that run saved, only if it matches this payload's window.
+            let window = timeStampBegin.timeIntervalSince1970.milliseconds...max(timeStampBegin, timeStampEnd).timeIntervalSince1970.milliseconds
+            let lastPage = isLive ? BTTScreenLifecycleTracker.lastPage : BTTScreenLifecycleTracker.previousRunLastPage(within: window)
             uploadCrashReport(kind: kind, sessionID: BlueTriangle.sessionID, message: message, stackTrace: stackTrace,
-                              pageName: nil, trafficSegment: nil, pageType: nil,
+                              pageName: lastPage?.name, trafficSegment: lastPage?.segment, pageType: lastPage?.pageType,
                               breadcrumbs: BlueTriangle.breadcrumbManager?.breadcrumbs(),
                               eMeta: eMeta, eIdentifier: location,
                               session: session, timeStampBegin: timeStampBegin)
@@ -328,10 +340,10 @@ private extension MetricKitWatchDog {
     /// `message` is just the summary and (if known) the crash location - at most two lines. The actual
     /// call stack goes in `stackTrace` instead, flattened to a single line (its own newlines replaced
     /// with spaces) rather than embedded in `message` alongside everything else.
-    func crashStyleMessage(summary: String, callStackTree: MXCallStackTree) -> (message: String, stackTrace: String?, location: String?) {
+    func crashStyleMessage(summary: String, callStackTree: MXCallStackTree, shape: MXCallStackTreeJSON.Shape) -> (message: String, stackTrace: String?, location: String?) {
         let appBinaryName = Bundle.main.infoDictionary?["CFBundleExecutable"] as? String
         let tree = MXCallStackTreeJSON.decode(from: callStackTree.jsonRepresentation())
-        let crashLocation = tree?.crashedThreadFrame(preferringBinaryNamed: appBinaryName)?.formattedCrashLocation()
+        let crashLocation = tree?.crashedThreadFrame(preferringBinaryNamed: appBinaryName, shape: shape)?.formattedCrashLocation()
 
         var messageLines = [summary]
         if let crashLocation {
@@ -339,7 +351,7 @@ private extension MetricKitWatchDog {
         }
         let message = messageLines.joined(separator: "\n")
 
-        let stackTraceText = tree?.formattedStackTrace() ?? "Call stack unavailable"
+        let stackTraceText = tree?.formattedStackTrace(shape: shape) ?? "Call stack unavailable"
         let stackTrace = stackTraceText
             .components(separatedBy: .newlines)
             .filter { !$0.isEmpty }

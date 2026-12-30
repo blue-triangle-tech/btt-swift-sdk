@@ -106,10 +106,7 @@ class ANRWatchDog{
         
         logger.debug("ANR Watch Dog : Warning potential ANR detected...  ")
         
-        let message = """
-Potential ANR Detected
-An task blocking main thread since \(self.errorTriggerInterval) seconds
-"""
+        let message = "Potential ANR Detected. A task blocked the main thread for \(self.errorTriggerInterval) seconds"
         if let timer = BlueTriangle.recentTimer() {
             timer.setEvent(BTTEvents.anrWarning)
             let breadcrumbs = BlueTriangle.breadcrumbManager?.breadcrumbs()
@@ -121,8 +118,11 @@ An task blocking main thread since \(self.errorTriggerInterval) seconds
             var nativeApp = NativeAppProperties.nstEmpty
             nativeApp.breadcrumbs = BlueTriangle.breadcrumbManager?.breadcrumbs()
             nativeApp.eMeta = EMetaBuilder.build(source: .anrWatchDog, build: EMetaBuilder.currentBuild, arch: EMetaBuilder.currentArch)
-            let report = CrashReport(sessionID: BlueTriangle.sessionID, ANRmessage: message, pageName: event.defaultPageName, segment: session.trafficSegmentName, pageType: session.pageType, nativeApp: nativeApp)
-            uploadReports(session: session, report: report, segment: session.trafficSegmentName, pageType: session.pageType, event: event)
+            let lastPage = BTTScreenLifecycleTracker.lastPage
+            let segment = lastPage?.segment ?? session.trafficSegmentName
+            let pageType = lastPage?.pageType ?? session.pageType
+            let report = CrashReport(sessionID: BlueTriangle.sessionID, ANRmessage: message, pageName: lastPage?.name ?? event.defaultPageName, segment: segment, pageType: pageType, nativeApp: nativeApp)
+            uploadReports(session: session, report: report, segment: segment, pageType: pageType, event: event)
         }
         logger.debug(message)
     }
